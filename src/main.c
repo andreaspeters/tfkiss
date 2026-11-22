@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <ctype.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <string.h>
@@ -50,13 +51,6 @@
 #include <bluetooth/rfcomm.h>
 #endif
 
-#ifdef USE_HIBAUD
-#include <sys/ioctl.h>
-#include <linux/fs.h>
-#include <linux/tty.h>
-#include <linux/serial.h>
-#endif
-
 #define TFKISS_MAIN
 #include "all.h"
 #include "tf.h"
@@ -65,28 +59,27 @@
 #include "kiss.h"
 #include "version.h"
 #include "pakratt232.h"
+#include "tray.h"
 
 //&&& hb9xar
 //&&&#undef unsigned
 
-#ifdef USE_AXIP
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/in_systm.h>
 #include <netinet/ip.h>
 #include <netdb.h>
 #include "axip.h"
-#endif
 
 /* external function declarations */
 extern void append_crc_16();
 extern void append_crc_rmnc();
 extern int check_crc_16();
 extern int check_crc_rmnc();
-extern void exit_proc();
+
 extern void hputs();
 extern void hputud();
-extern int init_proc();
+
 /*extern int isdigit(); */
 extern void l2init();
 extern void l2rest();
@@ -96,7 +89,7 @@ extern void l2tx();
 extern void lx();
 extern void lxinit();
 extern int read_init_file();
-extern void save_para();
+
 extern void sl2par();
 
 /* local function declarations */
@@ -119,6 +112,11 @@ extern int kisstype;
 extern int kiss_active;
 extern int axip_active;
 extern int pakratt232_enable;
+extern int kam_active;
+extern int kam_channel;
+
+extern int debug;
+extern int use_terminal;
 
 static void framedata_to_queue(char *buffer,int len);
 static void frame_to_l1(char *buffer,int len);
@@ -135,6 +133,14 @@ static struct hostqueue *hostq_root;
 static struct hostqueue *hostq_last;
 static int hostq_len;
 
+/* Display version and exit */
+static void
+version(void)
+{
+  printf("tfkiss %s\n", TFKISS_VERSION);
+  exit(0);
+}
+
 extern char device[MAXCHAR];
 extern int speed;
 extern int speedflag;
@@ -142,7 +148,6 @@ int use_socket;
 extern int use_foreground;
 static int terminated;
 static int kisslink;
-static int lock;
 extern char bluetooth_mac[MAXCHAR];
 extern int use_bluetooth;
 static int sockfd;
@@ -159,6 +164,9 @@ static char *rx_bufptr;
 static int rx_buflen;
 static int tx_kick;
 static short tx_port;
+static int kam_mode_confirmed;
+static unsigned char kam_host_probe[6];
+static size_t kam_host_probe_len;
 static struct timeval tv;
 static struct timezone tz;
 static struct timeval tv_old;
@@ -173,7 +181,6 @@ static union {
   struct sockaddr_un su;
 } addr;
 
-#ifdef USE_AXIP
 static char helpstr[256];
 int udpsock;
 int sock;
@@ -181,7 +188,6 @@ struct sockaddr_in udpbind;
 struct sockaddr_in to;
 struct sockaddr_in from;
 int fromlen;
-#endif
 
 /* defines for rx_state */
 #define ST_BEGIN 0
@@ -198,6 +204,7 @@ int fromlen;
 #define TTKISS "\033@k\r\n"
 
 static int exit_all();
+static void tray_quit(void);
 
 /* dummy data */
 unsigned short p1end;
@@ -343,7 +350,8 @@ void init_console()
   nkbd_termios.c_iflag = 0;
   nkbd_termios.c_iflag |= (IGNBRK|ICRNL);
   nkbd_termios.c_oflag = 0;
-  nkbd_termios.c_lflag = 0;
+  /* Keep terminal-generated job-control signals available in console mode. */
+  nkbd_termios.c_lflag = ISIG;
   nkbd_termios.c_cflag |= (CS8|CREAD|CLOCAL);
 #ifdef HAVE_CRTSCTS
   nkbd_termios.c_cflag &= ~(CSTOPB|PARENB|PARODD|CRTSCTS|HUPCL); 
@@ -370,16 +378,141 @@ void exit_console()
   tcsetattr(0,TCSADRAIN,&okbd_termios);
 }
 
-static int init_kisslink(char *serstr,int speed, int speedflag,int unlock) 
+/*
+ * Collect the KAM's reply to a command that was just written.
+ * Returns 1 as soon as the command prompt ("cmd:") is seen, 0 when
+ * the timeout expires first.
+ */
+static int kam_collect_response(int fd, char *response, size_t capacity,
+                                int timeout_ms)
+{
+  unsigned char input[256];
+  size_t response_len = 0;
+  struct timeval deadline;
+
+  if (capacity == 0)
+    return 0;
+  response[0] = '\0';
+  gettimeofday(&deadline, NULL);
+  deadline.tv_sec += timeout_ms / 1000;
+  deadline.tv_usec += (timeout_ms % 1000) * 1000;
+  if (deadline.tv_usec >= 1000000) { deadline.tv_sec++; deadline.tv_usec -= 1000000; }
+  for (;;) {
+    struct timeval now, timeout;
+    fd_set readable;
+    int ready;
+    ssize_t count;
+    gettimeofday(&now, NULL);
+    timeout.tv_sec = deadline.tv_sec - now.tv_sec;
+    timeout.tv_usec = deadline.tv_usec - now.tv_usec;
+    if (timeout.tv_usec < 0) { timeout.tv_sec--; timeout.tv_usec += 1000000; }
+    if (timeout.tv_sec < 0 || (timeout.tv_sec == 0 && timeout.tv_usec == 0))
+      break;
+    FD_ZERO(&readable);
+    FD_SET(fd, &readable);
+    ready = select(fd + 1, &readable, NULL, NULL, &timeout);
+    if (ready < 0 && errno == EINTR) continue;
+    if (ready <= 0) break;
+    count = read(fd, input, sizeof(input));
+    if (count <= 0) continue;
+    for (ssize_t i = 0; i < count; ++i) {
+      if (response_len + 1 < capacity) {
+        response[response_len++] = (char)input[i];
+        response[response_len] = '\0';
+      }
+      if (response_len >= 4 &&
+          memcmp(response + response_len - 4, "cmd:", 4) == 0)
+        return 1;
+    }
+  }
+  return 0;
+}
+
+/*
+ * Bounded settle phase for the RESET written after a mode switch.
+ * The KAM echoes the command and may print short boot text before
+ * its KISS interface is live; those bytes must reach this drain and
+ * never the normal KISS decoder. Success requires the reset echo to
+ * have been seen and a quiet interval to have passed afterwards.
+ * Seeing the command prompt ("cmd:") during the drain means the
+ * unit is still in terminal mode, which is an error. The whole wait
+ * is bounded by an upper timeout.
+ * Returns 0 when settled, 1 when a command prompt was detected,
+ * 2 when the timeout expired or the fd misbehaved.
+ */
+static int kam_settle_after_reset(int fd, int quiet_ms, int timeout_ms)
+{
+  unsigned char input[256];
+  struct timeval deadline;
+  struct timeval last_byte;
+  unsigned char tail[4];
+  size_t tail_len = 0;
+  int saw_echo = 0;
+  int prompt_seen = 0;
+  const long select_ms = 20;
+
+  gettimeofday(&deadline, NULL);
+  deadline.tv_sec += timeout_ms / 1000;
+  deadline.tv_usec += (timeout_ms % 1000) * 1000;
+  if (deadline.tv_usec >= 1000000) { deadline.tv_sec++; deadline.tv_usec -= 1000000; }
+  last_byte.tv_sec = 0;
+  last_byte.tv_usec = 0;
+  for (;;) {
+    struct timeval now, timeout;
+    fd_set readable;
+    int ready;
+    ssize_t count;
+    long remain_ms;
+    long slice_ms;
+
+    gettimeofday(&now, NULL);
+    remain_ms = (deadline.tv_sec - now.tv_sec) * 1000L +
+                (deadline.tv_usec - now.tv_usec) / 1000L;
+    if (remain_ms <= 0)
+      return prompt_seen ? 1 : 2;
+    if (saw_echo) {
+      long quiet_seen = (now.tv_sec - last_byte.tv_sec) * 1000L +
+                        (long)(now.tv_usec - last_byte.tv_usec) / 1000L;
+      if (quiet_seen >= quiet_ms)
+        return prompt_seen ? 1 : 0;
+    }
+    slice_ms = (remain_ms < select_ms) ? remain_ms : select_ms;
+    timeout.tv_sec = slice_ms / 1000;
+    timeout.tv_usec = (slice_ms % 1000) * 1000;
+    FD_ZERO(&readable);
+    FD_SET(fd, &readable);
+    ready = select(fd + 1, &readable, NULL, NULL, &timeout);
+    if (ready < 0) {
+      if (errno == EINTR) continue;
+      return prompt_seen ? 1 : 2;
+    }
+    if (ready <= 0) continue;
+    count = read(fd, input, sizeof(input));
+    if (count <= 0) continue;
+    saw_echo = 1;
+    gettimeofday(&last_byte, NULL);
+    for (int i = 0; i < (int)count; i++) {
+      if (tail_len < sizeof(tail))
+        tail[tail_len++] = input[i];
+      else {
+        memmove(tail, tail + 1, sizeof(tail) - 1);
+        tail[sizeof(tail) - 1] = input[i];
+      }
+      if (tail_len == sizeof(tail) && memcmp(tail, "cmd:", sizeof(tail)) == 0)
+        prompt_seen = 1;
+    }
+  }
+}
+
+static int init_kisslink(char *serstr,int speed, int speedflag)
 {
 #ifdef USE_BLUETOOTH
   struct sockaddr_rc addr = { 0 };
   int btsock;
 #endif
-#ifdef USE_HIBAUD
-  struct serial_struct ser_io;
-#endif
   int is_bluetooth = 0;
+
+  (void)speedflag;
     
 #ifdef USE_BLUETOOTH
   if (use_bluetooth && strlen(bluetooth_mac) > 0) {
@@ -426,19 +559,11 @@ static int init_kisslink(char *serstr,int speed, int speedflag,int unlock)
     return(1);
   }
 #endif
-#ifdef DEBUG
-  printf ( "successfully opened kisslink port \n");
-#endif 
+  if (debug)
+    printf ( "successfully opened kisslink port \n");
+  if (!is_bluetooth) {
   tcgetattr(kisslink,&org_termios);
-#ifdef USE_HIBAUD
-  if (speed == B38400 && !is_bluetooth) {
-    if (ioctl(kisslink,TIOCGSERIAL, &ser_io) < 0) {
-      printf("Error: can't get kisslink info\n");
-      close(kisslink);
-      return(1);
-    }
-  }
-#endif
+
   wrk_termios = org_termios;
   wrk_termios.c_cc[VTIME] = 0;
   wrk_termios.c_cc[VMIN] = 0;
@@ -458,31 +583,334 @@ static int init_kisslink(char *serstr,int speed, int speedflag,int unlock)
 #endif
   cfsetispeed(&wrk_termios,speed);
   cfsetospeed(&wrk_termios,speed);
-#ifdef USE_HIBAUD
-  if (speed == B38400 && !is_bluetooth) {
-    ser_io.flags &= ~ASYNC_SPD_MASK;
-    ser_io.flags |= speedflag;
-    if (ioctl(kisslink,TIOCSSERIAL, &ser_io) < 0) {
-      printf("Error: can't set kisslink info\n");
-      tcsetattr(kisslink,TCSADRAIN,&org_termios);
-      close(kisslink);
-      return(1);
-    }
-  }
-#endif
+
   tcsetattr(kisslink,TCSADRAIN,&wrk_termios);
+  }
   rx_state = ST_BEGIN;
   rx_port = 0;
   tx_kick = 0;
   tx_port = 0;
+  kam_mode_confirmed = 0;
+  kam_host_probe_len = 0;
 
   dotokiss() ; 
+
+  if (kam_active) {
+    static const unsigned char prompt_probe = '\r';
+    static const unsigned char hostmode_exit[] = {FEND, 'Q', FEND};
+
+    static const unsigned char intface_kiss[] = "INTFACE KISS\r";
+    static const unsigned char kissmode_on[] = "KISSMODE ON\r";
+    static const unsigned char reset_cmd[] = "RESET\r";
+    unsigned char input[256];
+    char response[512];
+    size_t response_len = 0;
+    int saw_prompt = 0;
+    int saw_hostmode = 0;
+    int saw_autobaud = 0;
+    int saw_callsign_prompt = 0;
+    struct timeval deadline;
+
+    if (write(kisslink, &prompt_probe, 1) != 1) {
+      put_error("Kantronics KAM: failed to probe command prompt");
+      return 1;
+    }
+    gettimeofday(&deadline, NULL);
+    deadline.tv_sec += 3;
+    while (!saw_prompt && !saw_hostmode) {
+      struct timeval now, timeout;
+      gettimeofday(&now, NULL);
+      timeout.tv_sec = deadline.tv_sec - now.tv_sec;
+      timeout.tv_usec = deadline.tv_usec - now.tv_usec;
+      if (timeout.tv_usec < 0) { timeout.tv_sec--; timeout.tv_usec += 1000000; }
+      if (timeout.tv_sec < 0 || (timeout.tv_sec == 0 && timeout.tv_usec == 0)) break;
+      fd_set readable;
+      FD_ZERO(&readable);
+      FD_SET(kisslink, &readable);
+      int ready = select(kisslink + 1, &readable, NULL, NULL, &timeout);
+      if (ready < 0 && errno == EINTR) continue;
+      if (ready <= 0) break;
+      ssize_t count = read(kisslink, input, sizeof(input));
+      if (count <= 0) continue;
+      for (ssize_t i = 0; i < count; ++i) {
+        if (response_len + 1 < sizeof(response)) {
+          response[response_len++] = (char)input[i];
+          response[response_len] = '\0';
+        }
+        if (response_len >= 4 &&
+            memcmp(response + response_len - 4, "cmd:", 4) == 0)
+          saw_prompt = 1;
+        if ((response_len >= 3 &&
+             memcmp(response + response_len - 3, "S00", 3) == 0) ||
+            (response_len >= 6 &&
+             memcmp(response + response_len - 6, "LLS00L", 6) == 0))
+          saw_hostmode = 1;
+        static const char autobaud_prompt[] = "PRESS * TO SET BAUD RATE";
+        if (response_len >= sizeof(autobaud_prompt) - 1 &&
+            memcmp(response + response_len - (sizeof(autobaud_prompt) - 1),
+                   autobaud_prompt, sizeof(autobaud_prompt) - 1) == 0)
+          saw_autobaud = 1;
+        static const char callsign_prompt[] = "ENTER YOUR CALLSIGN =>";
+        if (response_len >= sizeof(callsign_prompt) - 1 &&
+            memcmp(response + response_len - (sizeof(callsign_prompt) - 1),
+                   callsign_prompt, sizeof(callsign_prompt) - 1) == 0)
+          saw_callsign_prompt = 1;
+      }
+      if (saw_prompt || saw_hostmode || saw_autobaud || saw_callsign_prompt) break;
+    }
+    if (saw_autobaud || saw_callsign_prompt) {
+      if (saw_autobaud) {
+        static const unsigned char autobaud_ack = '*';
+        if (write(kisslink, &autobaud_ack, 1) != 1) {
+          put_error("Kantronics KAM: failed to acknowledge autobaud prompt");
+          return 1;
+        }
+      }
+      if (!saw_callsign_prompt && !saw_prompt) {
+        response_len = 0;
+        response[0] = '\0';
+        gettimeofday(&deadline, NULL);
+        deadline.tv_sec += 5;
+        while (!saw_callsign_prompt && !saw_prompt) {
+          struct timeval now, timeout;
+          gettimeofday(&now, NULL);
+          timeout.tv_sec = deadline.tv_sec - now.tv_sec;
+          timeout.tv_usec = deadline.tv_usec - now.tv_usec;
+          if (timeout.tv_usec < 0) { timeout.tv_sec--; timeout.tv_usec += 1000000; }
+          if (timeout.tv_sec < 0 || (timeout.tv_sec == 0 && timeout.tv_usec == 0)) break;
+          fd_set readable;
+          FD_ZERO(&readable);
+          FD_SET(kisslink, &readable);
+          int ready = select(kisslink + 1, &readable, NULL, NULL, &timeout);
+          if (ready < 0 && errno == EINTR) continue;
+          if (ready <= 0) break;
+          ssize_t count = read(kisslink, input, sizeof(input));
+          if (count <= 0) continue;
+          for (ssize_t i = 0; i < count; ++i) {
+            if (response_len + 1 < sizeof(response)) {
+              response[response_len++] = (char)input[i];
+              response[response_len] = '\0';
+            }
+            if (response_len >= 22 &&
+                memcmp(response + response_len - 22,
+                       "ENTER YOUR CALLSIGN =>", 22) == 0)
+              saw_callsign_prompt = 1;
+            if (response_len >= 4 &&
+                memcmp(response + response_len - 4, "cmd:", 4) == 0)
+              saw_prompt = 1;
+          }
+        }
+      }
+    }
+    if (saw_callsign_prompt) {
+      /*
+       * The KAM asks for a station callsign at boot. tfkiss answers with the
+       * fixed placeholder N0CALL so startup never aborts; the operator sets
+       * the real station ID later from the KISS console (ESC I).
+       */
+      static const unsigned char callsign_reply[] = "N0CALL\r";
+      if (write(kisslink, callsign_reply, sizeof(callsign_reply)) !=
+          (ssize_t)sizeof(callsign_reply)) {
+        put_error("Kantronics KAM: failed to send callsign reply");
+        return 1;
+      }
+      saw_prompt = 0;
+      response_len = 0;
+      response[0] = '\0';
+      gettimeofday(&deadline, NULL);
+      deadline.tv_sec += 5;
+      while (!saw_prompt) {
+        struct timeval now, timeout;
+        gettimeofday(&now, NULL);
+        timeout.tv_sec = deadline.tv_sec - now.tv_sec;
+        timeout.tv_usec = deadline.tv_usec - now.tv_usec;
+        if (timeout.tv_usec < 0) { timeout.tv_sec--; timeout.tv_usec += 1000000; }
+        if (timeout.tv_sec < 0 || (timeout.tv_sec == 0 && timeout.tv_usec == 0)) break;
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(kisslink, &readable);
+        int ready = select(kisslink + 1, &readable, NULL, NULL, &timeout);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) break;
+        ssize_t count = read(kisslink, input, sizeof(input));
+        if (count <= 0) continue;
+        for (ssize_t i = 0; i < count; ++i) {
+          if (response_len + 1 < sizeof(response)) {
+            response[response_len++] = (char)input[i];
+            response[response_len] = '\0';
+          }
+          if (response_len >= 4 &&
+              memcmp(response + response_len - 4, "cmd:", 4) == 0)
+            saw_prompt = 1;
+        }
+      }
+    }
+    if (saw_hostmode) {
+      if (write(kisslink, hostmode_exit, sizeof(hostmode_exit)) !=
+          (ssize_t)sizeof(hostmode_exit)) {
+        put_error("Kantronics KAM: failed to leave host mode");
+        return 1;
+      }
+      response_len = 0;
+      response[0] = '\0';
+      saw_prompt = 0;
+      gettimeofday(&deadline, NULL);
+      deadline.tv_sec += 3;
+      while (!saw_prompt) {
+        struct timeval now, timeout;
+        gettimeofday(&now, NULL);
+        timeout.tv_sec = deadline.tv_sec - now.tv_sec;
+        timeout.tv_usec = deadline.tv_usec - now.tv_usec;
+        if (timeout.tv_usec < 0) { timeout.tv_sec--; timeout.tv_usec += 1000000; }
+        if (timeout.tv_sec < 0 || (timeout.tv_sec == 0 && timeout.tv_usec == 0)) break;
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(kisslink, &readable);
+        int ready = select(kisslink + 1, &readable, NULL, NULL, &timeout);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) break;
+        ssize_t count = read(kisslink, input, sizeof(input));
+        if (count <= 0) continue;
+        for (ssize_t i = 0; i < count; ++i) {
+          if (response_len + 1 < sizeof(response)) {
+            response[response_len++] = (char)input[i];
+            response[response_len] = '\0';
+          }
+          if (response_len >= 4 &&
+              memcmp(response + response_len - 4, "cmd:", 4) == 0) {
+            saw_prompt = 1;
+            break;
+          }
+        }
+      }
+    }
+    if (!saw_prompt && !saw_hostmode && !saw_autobaud && !saw_callsign_prompt) {
+      /* KISS does not answer a CR prompt probe. Use its documented exit frame
+       * and require a terminal prompt before attempting command-mode setup. */
+      static const unsigned char kiss_exit_probe[] = {FEND, 0xff, FEND};
+      static const unsigned char expected_banner[] =
+          {FEND, FEND, 'S', '0', '0', FEND};
+      response_len = 0;
+      response[0] = '\0';
+      if (write(kisslink, kiss_exit_probe, sizeof(kiss_exit_probe)) !=
+          (ssize_t)sizeof(kiss_exit_probe)) {
+        put_error("Kantronics KAM: failed to send automatic KISS-mode probe");
+        return 1;
+      }
+      gettimeofday(&deadline, NULL);
+      deadline.tv_sec += 3;
+      while (!saw_prompt && !saw_hostmode) {
+        struct timeval now, timeout;
+        gettimeofday(&now, NULL);
+        timeout.tv_sec = deadline.tv_sec - now.tv_sec;
+        timeout.tv_usec = deadline.tv_usec - now.tv_usec;
+        if (timeout.tv_usec < 0) { timeout.tv_sec--; timeout.tv_usec += 1000000; }
+        if (timeout.tv_sec < 0 || (timeout.tv_sec == 0 && timeout.tv_usec == 0)) break;
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(kisslink, &readable);
+        int ready = select(kisslink + 1, &readable, NULL, NULL, &timeout);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) break;
+        ssize_t count = read(kisslink, input, sizeof(input));
+        if (count <= 0) continue;
+        for (ssize_t i = 0; i < count; ++i) {
+          if (response_len + 1 < sizeof(response)) {
+            response[response_len++] = (char)input[i];
+            response[response_len] = '\0';
+          }
+          if (response_len >= 4 &&
+              memcmp(response + response_len - 4, "cmd:", 4) == 0)
+            saw_prompt = 1;
+          if ((response_len >= 3 &&
+               memcmp(response + response_len - 3, "S00", 3) == 0) ||
+              (response_len >= 6 &&
+               memcmp(response + response_len - 6, "LLS00L", 6) == 0) ||
+              (response_len >= sizeof(expected_banner) &&
+               memcmp(response + response_len - sizeof(expected_banner),
+                      expected_banner, sizeof(expected_banner)) == 0))
+            saw_hostmode = 1;
+        }
+      }
+      if (saw_hostmode) {
+        if (write(kisslink, hostmode_exit, sizeof(hostmode_exit)) !=
+            (ssize_t)sizeof(hostmode_exit)) {
+          put_error("Kantronics KAM: failed to leave detected host mode");
+          return 1;
+        }
+        response_len = 0;
+        response[0] = '\0';
+        saw_prompt = kam_collect_response(kisslink, response, sizeof(response), 3000);
+        if (!saw_prompt)
+          put_error("Kantronics KAM: host-mode exit probe did not return command prompt");
+      }
+      if (saw_prompt && debug)
+        printf("Kantronics KAM: KISS exit probe returned command prompt; starting KISS setup\n");
+    }
+    if (saw_prompt) {
+      /*
+       * Firmware 6.0 (live evidence: KAM-61352321-6.0) switches the
+       * serial interface with "INTFACE KISS" and answers "EH?" to
+       * "KISSMODE ON"; the legacy 2.x firmware only knows
+       * "KISSMODE ON". Try the 6.0 command first, fall back to the
+       * legacy command when the unit rejects it or stays silent,
+       * then commit the switch with RESET.
+       */
+      int intface_ok = 0;
+
+      if (write(kisslink, intface_kiss, sizeof(intface_kiss) - 1) !=
+          (ssize_t)(sizeof(intface_kiss) - 1)) {
+        put_error("Kantronics KAM: failed to send INTFACE KISS");
+        return 1;
+      }
+      if (kam_collect_response(kisslink, response, sizeof(response), 300))
+        intface_ok = (strstr(response, "EH?") == NULL);
+      if (!intface_ok &&
+          write(kisslink, kissmode_on, sizeof(kissmode_on) - 1) !=
+              (ssize_t)(sizeof(kissmode_on) - 1)) {
+        put_error("Kantronics KAM: failed to send KISSMODE ON fallback");
+        return 1;
+      }
+      if (write(kisslink, reset_cmd, sizeof(reset_cmd) - 1) !=
+          (ssize_t)(sizeof(reset_cmd) - 1)) {
+        put_error("Kantronics KAM: failed to send RESET after mode switch");
+        return 1;
+      }
+      /*
+       * Bounded settle: drain the reset echo/boot text before
+       * confirming KISS mode. While the switch is unconfirmed, no
+       * parameter frames may go out, otherwise we race the reset
+       * and the echoes of those frames are misdecoded.
+       */
+      switch (kam_settle_after_reset(kisslink, 300, 2000)) {
+      case 0:
+        kam_mode_confirmed = 1;
+        if (debug)
+          printf("Kantronics KAM: RESET settled, KISS mode confirmed\n");
+        break;
+      case 1:
+        put_error("Kantronics KAM: command prompt seen after RESET; KISS transition unconfirmed, holding parameter frames");
+        break;
+      default:
+        put_error("Kantronics KAM: no reset echo with quiet interval before timeout; KISS transition unconfirmed, holding parameter frames");
+        break;
+      }
+    }
+    if (!saw_prompt && !saw_hostmode)
+      put_error("Kantronics KAM: mode unknown after command and KISS-exit probes; holding parameter and data frames");
+  }
 
   return(0);
 }
  
 static int exit_kisslink()
 {
+  if (kam_active) {
+    static const unsigned char kiss_exit[] = {FEND, 0xff, FEND};
+    if (write(kisslink, kiss_exit, sizeof(kiss_exit)) !=
+        (ssize_t)sizeof(kiss_exit))
+      put_error("Kantronics KAM: could not confirm KISS exit frame was written");
+  }
   if (pakratt232_enable) {
     pakratt232_close(kisslink);
     return 0;
@@ -498,7 +926,6 @@ static int exit_kisslink()
 
 static int init_axip()
 {
-#ifdef USE_AXIP
 
 /*
  * The bzero is not strictly required - it simply zeros out the
@@ -551,15 +978,12 @@ static int init_axip()
     }
   }
   return(0);
-#endif
 }
 
 static void exit_axip()
 {
-#ifdef USE_AXIP
   if (ip_mode) close(sock);
   if (udp_mode) close(udpsock);
-#endif
 }
 
 static void alloc_hostqbuf()
@@ -638,10 +1062,11 @@ BOOLEAN ishput()
 void hputc(char ch)
 {
   int res;
-//#ifdef DEBUG  
-//  printf("Debug hputc: = 0x%02X (%d)\n", ch, ch);  
-//#endif
 
+
+  if (use_terminal) {
+    (void)((write(1,&ch,1) == -1) ? 0 : 1);
+  }
   if (use_socket) {
     if (connected) {
       res = write(consockfd,&ch,1);
@@ -651,7 +1076,7 @@ void hputc(char ch)
       }
     }
   }
-  else {
+  else if (!use_terminal) {
     (void)((write(1,&ch,1) == -1) ? 0 : 1);
   }
 }
@@ -678,13 +1103,13 @@ static void host_to_queue(char *buffer,int len)
   char *bufptr;
   int i;
   
-#ifdef DEBUG  
-  printf("Debug host_to_queue: ");
-  for (size_t i = 0; i < len; i++) {
+  if (debug) {
+    printf("Debug host_to_queue: ");
+    for (size_t i = 0; i < len; i++) {
       printf("%d ", buffer[i]);
+    }
+    printf("\n");
   }
-  printf("\n");
-#endif
 
   bufptr = buffer;
   i = 0;
@@ -704,12 +1129,13 @@ void send_kisscmd(int cmd,int value)
   char val2;
 
   if (!kiss_active) return;
+  if (kam_active && !kam_mode_confirmed) return;
   if (pakratt232_enable) return;
   if (kisstype == KISS_RMNC) return;
   if ((cmd < CMD_TXDELAY) || (cmd > CMD_FULLDUP)) return;
   tx_bufptr = tx_buffer;
   *tx_bufptr++ = FEND;
-  *tx_bufptr++ = (char)cmd;
+  *tx_bufptr++ = (char)(cmd | (kam_active ? (kam_channel << 4) : 0));
   len = 2;
   val2 = (char)(value & 0xFF);
   switch (val2) {
@@ -765,11 +1191,9 @@ static void kissframe_to_tnc()
         tmp_buflen++;
       }
     }
-#ifdef USE_AXIP
     if (axip_active) {
       if (from_kiss(tmp_buffer + 1,tmp_buflen - 1)) continue;
     }
-#endif
     if (!kiss_active) continue;
     if (pakratt232_enable) {
       (void)pakratt232_send_raw(kisslink,
@@ -779,7 +1203,7 @@ static void kissframe_to_tnc()
     }
     switch (kisstype) {
     case KISS_NORMAL:
-      *tmp_buffer = 0x00;
+      *tmp_buffer = (char)(kam_active ? (kam_channel << 4) : 0x00);
       break;
     case KISS_SMACK:
       *tmp_buffer = 0x80;
@@ -824,9 +1248,8 @@ static void frame_to_l1(char *buffer,int len)
 {
   int i;
 
-#ifdef DEBUG
-  printf("frame_to_l1: rx_port=%d len=%d, buffer=\"%.*s\"\n", rx_port, len, len, buffer);
-#endif
+  if (debug)
+    printf("frame_to_l1: rx_port=%d len=%d, buffer=\"%.*s\"\n", rx_port, len, len, buffer);
 
   l1put((short)(0x8001 + rx_port * 0x100));
   for (i=0;i<len;i++) {
@@ -859,7 +1282,6 @@ static void frame_valid(char *buffer,int len,int type)
   }
 }
 
-#ifdef USE_AXIP
 
 /* Convert ascii callsign to internal format */
 int
@@ -1025,7 +1447,6 @@ unsigned char *targetip;
   }
 }
 
-#endif
 
 /* put data received over kisslink in rxbuffer */
 static void framedata_to_queue(char *buffer,int len)
@@ -1035,18 +1456,18 @@ static void framedata_to_queue(char *buffer,int len)
   char ch;
   char tmpstr[MAXCHAR];
 
-#ifdef DEBUG
-  if (len >= MAXCHAR) len = MAXCHAR - 1;
-  for (i = 0; i < len; i++) {
-      char c = buffer[i];
-      if (c >= 32 && c <= 126)    // druckbare ASCII-Zeichen
-          tmpstr[i] = c;
-      else
-          tmpstr[i] = '.';        // Platzhalter f�r Nicht-ASCII
+  if (debug) {
+    if (len >= MAXCHAR) len = MAXCHAR - 1;
+    for (i = 0; i < len; i++) {
+        char c = buffer[i];
+        if (c >= 32 && c <= 126)
+            tmpstr[i] = c;
+        else
+            tmpstr[i] = '.';
+    }
+    tmpstr[len] = '\0';
+    printf("framedata_to_queue: len=%d, buffer=\"%s\"\n", len, tmpstr);
   }
-  tmpstr[len] = '\0';
-  printf("framedata_to_queue: len=%d, buffer=\"%s\"\n", len, tmpstr);
-#endif
 
   i = 0;
   bufptr = buffer;
@@ -1085,8 +1506,8 @@ static void framedata_to_queue(char *buffer,int len)
           break;
         }
         if (rx_state != ST_BEGIN) {
-          /* only port 0 allowed */
-          if (rx_port != 0x00) {
+          /* Standard KISS supports only port 0 here; KAM routes both radios. */
+          if (rx_port != 0x00 && !kam_active) {
             rx_state = ST_BEGIN;
             sprintf(tmpstr,"illegal port received: %d",rx_port);
             put_error(tmpstr);
@@ -1104,8 +1525,7 @@ static void framedata_to_queue(char *buffer,int len)
       switch (ch) {
       case FEND:
         frame_valid(rx_buffer,rx_buflen,kisstype);
-#ifdef DEBUG
-        {
+        if (debug) {
           int j;
           printf("framedata_to_queue: COMPLETE frame received, len=%d\n", rx_buflen);
           printf("  Data (ASCII): \"");
@@ -1117,7 +1537,6 @@ static void framedata_to_queue(char *buffer,int len)
               putchar('.');
           }
         }
-#endif
         rx_state = ST_PORT;
         break;
       case FESC:
@@ -1193,9 +1612,8 @@ static void switchback()
   sprintf ( buf, "%c%c%c%c\n" , (char)255 , (char)255 , (char)0 , (char)0 ) ; 
   if ( tnc_to_kiss ) 
       {
-#ifdef DEBUG
-	printf ( "trying to switch tnc back to hostmode \n" ) ; 
-#endif
+        if (debug)
+	  printf ( "trying to switch tnc back to hostmode \n" ) ;
         (void)((write ( kisslink, buf , strlen ( buf ) ) == -1) ? 0 : 1);
 	/* printf ( buf ) ; */
       } ;
@@ -1209,11 +1627,16 @@ static void sigterm()
   signal(SIGTERM, SIG_IGN);
 }
 
+static void sigint()
+{
+  terminated = 1;
+}
+
 static int exit_all()
 {
+  tray_shutdown();
   free(buffers);
   
-  save_para();
 
   if (use_socket) {
     if (connected) {
@@ -1226,7 +1649,6 @@ static int exit_all()
     exit_console();
   }
 
-  exit_proc();
 
   if (axip_active) {
     exit_axip();
@@ -1239,13 +1661,17 @@ static int exit_all()
   return(0);
 }
 
+static void tray_quit(void)
+{
+  terminated = 1;
+}
+
 void dotokiss(void)
   {
   if ( tnc_to_kiss ) 
       {
-#ifdef DEBUG
-	printf ( "trying to switch tnc to kiss \n" ) ; 
-#endif
+        if (debug)
+	  printf ( "trying to switch tnc to kiss \n" ) ;
         (void)((write ( kisslink, TTKISS , strlen ( TTKISS ) ) == -1) ? 0 : 1);
 	/* printf ( TTKISS ) ; */
       } ; 
@@ -1256,7 +1682,7 @@ int main(int argc,char *argv[])
 {
   int len;
   char buffer[1024];
-  int unlock;
+
   socklen_t clilen;
   int servlen;
   struct sockaddr_un serv_addr;
@@ -1267,14 +1693,12 @@ int main(int argc,char *argv[])
   int max_fd;
   int count;
 
-#ifdef USE_AXIP
   int n, hdr_len;
   unsigned char buf[MAX_FRAME];
 #ifdef __NetBSD__
   struct ip *ipptr;
 #else
   struct iphdr *ipptr; 
-#endif
 #endif
   umask(0); /* don't filter file-permissions */
 
@@ -1284,24 +1708,22 @@ int main(int argc,char *argv[])
     exit(1);
   }
     
-  if (read_init_file(argc,argv,&unlock)) {
+  if (read_init_file(argc,argv)) {
     free(buffers);
     exit(1);
   }
 
   if (axip_active) {
-#ifdef DEBUG          
-    printf("Use AXIP\n");
-#endif          
+    if (debug)
+      printf("Use AXIP\n");
     if (init_axip()) {
       free(buffers);
       exit(1);
     }
   }
   if (kiss_active) {
-#ifdef DEBUG          
-    printf("Use KISS\n");
-#endif          
+    if (debug)
+      printf("Use KISS\n");
     if (pakratt232_enable) {
       kisslink = pakratt232_open(device, speed);
       if (kisslink < 0 || pakratt232_init(kisslink)) {
@@ -1310,7 +1732,7 @@ int main(int argc,char *argv[])
         if (axip_active) exit_axip();
         exit(1);
       }
-    } else if (init_kisslink(device,speed,speedflag,unlock)) {
+    } else if (init_kisslink(device,speed,speedflag)) {
       free(buffers);
       if (axip_active)
         exit_axip();
@@ -1319,9 +1741,8 @@ int main(int argc,char *argv[])
   }
   
   if (use_socket) {
-#ifdef DEBUG          
-    printf("Use Socket\n");
-#endif          
+    if (debug)
+      printf("Use Socket\n");
     if (use_socket == 2) {
       saddr = build_sockaddr(tfkiss_socket,&servlen);
       if (!saddr) {
@@ -1384,26 +1805,13 @@ int main(int argc,char *argv[])
     printf(SIG_D);
     printf(SIG6);
 
- #ifndef DEBUG    
-     if (!use_foreground && fork() != 0)
+     if (!use_foreground && !debug && !use_terminal && fork() != 0)
        exit(0);
- #endif
 
-    if (init_proc()) {
-      free(buffers);
-      close(sockfd);
-      if (axip_active)
-        exit_axip();
-      if (kiss_active)
-        exit_kisslink();
-      exit(1);
-    }
-#ifdef DEBUG          
-    printf("Init ok\n");
-#endif          
+    if (debug)
+      printf("Init ok\n");
 
- #ifndef DEBUG    
-     if (!use_foreground) {
+     if (!use_foreground && !debug && !use_terminal) {
        close(0);
        close(1);
        close(2);
@@ -1411,26 +1819,24 @@ int main(int argc,char *argv[])
        setsid();
        signal(SIGPIPE, SIG_IGN);
      }
- #endif    
+
    }
-  else {
-
-    if (init_proc()) {
-      free(buffers);
-      if (axip_active)
-        exit_axip();
-      if (kiss_active)
-        exit_kisslink();
-      exit(1);
-    }
-
+  else if (use_terminal) {
     init_console();
   } ;
 
   signal(SIGHUP, SIG_IGN);
-  signal(SIGTSTP, SIG_IGN);
-  signal(SIGTTIN, SIG_IGN);
-  signal(SIGTTOU, SIG_IGN);
+  if (use_terminal) {
+    signal(SIGINT, sigint);
+    signal(SIGTSTP, SIG_DFL);
+    signal(SIGTTIN, SIG_DFL);
+    signal(SIGTTOU, SIG_DFL);
+  }
+  else {
+    signal(SIGTSTP, SIG_IGN);
+    signal(SIGTTIN, SIG_IGN);
+    signal(SIGTTOU, SIG_IGN);
+  }
   signal(SIGTERM, sigterm);
   signal(SIGUSR1, switchback );  /* oe1smc */ 
 
@@ -1445,7 +1851,8 @@ int main(int argc,char *argv[])
   sl2par();
   l2init();
   lxinit();
-  if (!use_socket) {
+  tray_init(tray_quit);
+  if (use_terminal) {
     /* print signon message */
     hputs(SIG1);
     hputud(LINKNMBR);
@@ -1466,12 +1873,16 @@ int main(int argc,char *argv[])
     
     max_fd = 0;
     FD_ZERO(&rmask);
-    if (!use_socket) {
+    if (tray_fd() >= 0) {
+      FD_SET(tray_fd(), &rmask);
+      if (tray_fd() >= max_fd)
+        max_fd = tray_fd() + 1;
+    }
+    if (use_terminal) {
       FD_SET(0,&rmask);
       max_fd = 1;
     }
     if (axip_active) {
-#ifdef USE_AXIP
       if (ip_mode) {
         FD_SET(sock,&rmask);
         if (sock > max_fd - 1)
@@ -1482,7 +1893,6 @@ int main(int argc,char *argv[])
         if (udpsock > max_fd - 1)
           max_fd = udpsock + 1;
       }
-#endif
     }
     if (kiss_active) {
       FD_SET(kisslink,&rmask);
@@ -1515,7 +1925,10 @@ int main(int argc,char *argv[])
       continue;
     }
 
-    if (!use_socket) {
+    if (tray_fd() >= 0 && FD_ISSET(tray_fd(), &rmask))
+      tray_process_events();
+
+    if (use_terminal) {
       if (FD_ISSET(0,&rmask)) {
         if ((len = read(0,buffer,1024))) {
           host_to_queue(buffer,len);
@@ -1523,7 +1936,6 @@ int main(int argc,char *argv[])
       }
     }
     if (axip_active) {
-#ifdef USE_AXIP
       if (udp_mode) {
         if (FD_ISSET(udpsock,&rmask)) {
           fromlen = sizeof from;
@@ -1555,7 +1967,6 @@ int main(int argc,char *argv[])
           if (n > hdr_len) from_ip(buf+hdr_len,n-hdr_len);
         }
       } /* if ip_mode */
-#endif
     }
     if (kiss_active) {
       if (FD_ISSET(kisslink,&rmask)) {
@@ -1570,6 +1981,40 @@ int main(int argc,char *argv[])
             frame_to_l1(buffer, (int)frame_len);
           }
         } else if ((len = read(kisslink,buffer,1024))) {
+          int hostmode_banner = 0;
+          if (kam_active && !kam_mode_confirmed) {
+            static const unsigned char expected_banner[] =
+                {FEND, FEND, 'S', '0', '0', FEND};
+            static const unsigned char hostmode_exit[] = {FEND, 'Q', FEND};
+            for (int i = 0; i < len; ++i) {
+              if (kam_host_probe_len < sizeof(kam_host_probe))
+                kam_host_probe[kam_host_probe_len++] = (unsigned char)buffer[i];
+              else {
+                memmove(kam_host_probe, kam_host_probe + 1,
+                        sizeof(kam_host_probe) - 1);
+                kam_host_probe[sizeof(kam_host_probe) - 1] = (unsigned char)buffer[i];
+              }
+              if (kam_host_probe_len >= sizeof(expected_banner) &&
+                  (unsigned char)buffer[i] == FEND) {
+                unsigned char candidate[sizeof(expected_banner)];
+                size_t have = kam_host_probe_len;
+                if (have >= sizeof(candidate)) {
+                  memcpy(candidate, kam_host_probe + have - sizeof(candidate), sizeof(candidate));
+                  if (memcmp(candidate, expected_banner, sizeof(candidate)) == 0)
+                    hostmode_banner = 1;
+                }
+              }
+            }
+            if (hostmode_banner) {
+              if (write(kisslink, hostmode_exit, sizeof(hostmode_exit)) !=
+                  (ssize_t)sizeof(hostmode_exit))
+                put_error("Kantronics KAM: could not write host-mode exit frame");
+              kam_host_probe_len = 0;
+              if (debug)
+                printf("Kantronics KAM: host mode banner detected; sent KISS exit sequence\n");
+              continue;
+            }
+          }
           framedata_to_queue(buffer,len);
         }
       }
@@ -1590,9 +2035,8 @@ int main(int argc,char *argv[])
       else {
         if (FD_ISSET(consockfd,&rmask)) {
           len = read(consockfd,buffer,1024);
-#ifdef DEBUG
-          printf("ReadFromSocket Debug: buffer[0] = 0x%02X (%d)\n", (unsigned char)buffer[0], (unsigned char)buffer[0]);
-#endif          
+          if (debug)
+            printf("ReadFromSocket Debug: buffer[0] = 0x%02X (%d)\n", (unsigned char)buffer[0], (unsigned char)buffer[0]);
           if ((len == -1) || (len == 0)) {
             close(consockfd);
             connected = 0;
