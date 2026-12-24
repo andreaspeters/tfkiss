@@ -871,6 +871,8 @@ unsigned short msg;
     static char     *frmrp;
     static MBHEAD   *mbp;
 
+    if (nmbfre <= TXBREMSE) return;     /* keiner liest: Meldung wegwerfen */
+
     putchr('(',mbp = (MBHEAD *)allocb());
     putudc((lnkpoi - lnktbl) + 1,mbp);
     putstr(") ",mbp);

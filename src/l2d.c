@@ -67,7 +67,7 @@
 #include "l2ext.h"
 
 /* external function declarations */
-extern void reset();
+extern void nobufs();
 extern void DIinc();
 extern void decEI();
 extern char sendok;
@@ -1005,7 +1005,8 @@ LEHEAD *allocb()
     LEHEAD *ret;                        /* Buffer Rueckgabewert           */
 
     DIinc();                            /* keine Ints. > Listenkonsistenz */
-    if (!nmbfre--) reset();             /* Freibufferz., ggf. Neustart    */
+    if (!nmbfre) nobufs();              /* keine mehr: kehrt nicht zurueck */
+    --nmbfre;                           /* Freibufferzaehler              */
     ret = tfunlink(freel.head);           /* Buffer aus Liste aushaengen    */
     decEI();                            /* Interrupts nun wieder erlaubt  */
     return(ret);                        /* Zeiger auf Freibuffer zurueck  */
