@@ -52,6 +52,8 @@
 #endif
 
 #define TFKISS_MAIN
+#include <poll.h>
+#include <time.h>
 #include "all.h"
 #include "tf.h"
 #include "l2.h"
@@ -147,7 +149,8 @@ extern int speedflag;
 int use_socket;
 extern int use_foreground;
 static int terminated;
-static int kisslink;
+static int kisslink = -1;   /* -1: link lost, main loop reopens it */
+static time_t kisslink_try; /* time of the last attempt to reopen it */
 extern char bluetooth_mac[MAXCHAR];
 extern int use_bluetooth;
 static int sockfd;
@@ -514,7 +517,9 @@ static int kam_settle_after_reset(int fd, int quiet_ms, int timeout_ms)
   }
 }
 
-static int init_kisslink(char *serstr,int speed, int speedflag)
+/* quiet: don't print why it failed; the daemon has closed stdout, and a
+ * lost link is tried again and again */
+static int init_kisslink(char *serstr,int speed, int speedflag, int quiet)
 {
 #ifdef USE_BLUETOOTH
   struct sockaddr_rc addr = { 0 };
@@ -527,9 +532,9 @@ static int init_kisslink(char *serstr,int speed, int speedflag)
 #ifdef USE_BLUETOOTH
   if (use_bluetooth && strlen(bluetooth_mac) > 0) {
     is_bluetooth = 1;
-    printf("Use Bluetooth RFCOMM device %s\n", bluetooth_mac);
+    if (!quiet) printf("Use Bluetooth RFCOMM device %s\n", bluetooth_mac);
     if ((btsock = socket(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_RFCOMM)) == -1) {
-      printf("Error: can't create Bluetooth RFCOMM socket\n");
+      if (!quiet) printf("Error: can't create Bluetooth RFCOMM socket\n");
       return(1);
     }
      
@@ -537,7 +542,7 @@ static int init_kisslink(char *serstr,int speed, int speedflag)
     {
       unsigned int h1,h2,h3,h4,h5,h6;
       if (sscanf(bluetooth_mac,"%2x:%2x:%2x:%2x:%2x:%2x", &h1,&h2,&h3,&h4,&h5,&h6) != 6) {
-        printf("Error: invalid Bluetooth MAC address format\n");
+        if (!quiet) printf("Error: invalid Bluetooth MAC address format\n");
         close(btsock);
         return(1);
       }
@@ -551,21 +556,21 @@ static int init_kisslink(char *serstr,int speed, int speedflag)
     addr.rc_channel = (uint8_t)1;
      
     if (connect(btsock, (struct sockaddr *)&addr, sizeof(addr)) == -1) {
-      printf("Error: can't connect to Bluetooth device %s\n", bluetooth_mac);
+      if (!quiet) printf("Error: can't connect to Bluetooth device %s\n", bluetooth_mac);
       close(btsock);
       return(1);
     }
      
     kisslink = btsock;
   } else {
-    if ((kisslink = open(serstr,O_RDWR|O_NONBLOCK)) == -1) {
-      printf("Error: can't open kisslink port %s \n", serstr );
+    if ((kisslink = open(serstr,O_RDWR|O_NONBLOCK|O_NOCTTY)) == -1) {
+      if (!quiet) printf("Error: can't open kisslink port %s \n", serstr );
       return(1);
     }
   }
 #else
-  if ((kisslink = open(serstr,O_RDWR|O_NONBLOCK)) == -1) {
-    printf("Error: can't open kisslink port %s \n", serstr );
+  if ((kisslink = open(serstr,O_RDWR|O_NONBLOCK|O_NOCTTY)) == -1) {
+    if (!quiet) printf("Error: can't open kisslink port %s \n", serstr );
     return(1);
   }
 #endif
@@ -915,6 +920,7 @@ static int init_kisslink(char *serstr,int speed, int speedflag)
  
 static int exit_kisslink()
 {
+  if (kisslink == -1) return(0);
   if (kam_active) {
     static const unsigned char kiss_exit[] = {FEND, 0xff, FEND};
     if (write(kisslink, kiss_exit, sizeof(kiss_exit)) !=
@@ -1138,7 +1144,7 @@ void send_kisscmd(int cmd,int value)
   int len;
   char val2;
 
-  if (!kiss_active) return;
+  if (!kiss_active || (kisslink == -1)) return;
   if (kam_active && !kam_mode_confirmed) return;
   if (pakratt232_enable) return;
   if (kisstype == KISS_RMNC) return;
@@ -1204,7 +1210,7 @@ static void kissframe_to_tnc()
     if (axip_active) {
       if (from_kiss(tmp_buffer + 1,tmp_buflen - 1)) continue;
     }
-    if (!kiss_active) continue;
+    if (!kiss_active || (kisslink == -1)) continue; /* L2 repeats it */
     if (pakratt232_enable) {
       (void)pakratt232_send_raw(kisslink,
                                 (unsigned char *)tmp_buffer + 1,
@@ -1620,7 +1626,7 @@ static void switchback()
   char buf[9] ; 
 
   sprintf ( buf, "%c%c%c%c\n" , (char)255 , (char)255 , (char)0 , (char)0 ) ; 
-  if ( tnc_to_kiss ) 
+  if ( tnc_to_kiss && (kisslink != -1) )
       {
         if (debug)
 	  printf ( "trying to switch tnc back to hostmode \n" ) ;
@@ -1669,6 +1675,72 @@ static int exit_all()
     }
   }
   return(0);
+}
+
+/* the device is gone (USB unplugged, other end of the PTY closed, Bluetooth
+ * out of range): close it, or select() reports it readable forever */
+static void lost_kisslink(void)
+{
+  put_error("kisslink lost, trying to reopen it");
+  if (pakratt232_enable)
+    pakratt232_close(kisslink);
+  else
+    close(kisslink);
+  kisslink = -1;
+  kisslink_try = time(NULL);
+}
+
+/* try to reopen a lost link: once a second, or every 30 seconds for
+ * Bluetooth, where a connect() to an absent device blocks for a while */
+static void reopen_kisslink(void)
+{
+  time_t now;
+  int failed;
+
+  now = time(NULL);
+  if ((now >= kisslink_try) &&
+      (now - kisslink_try < (use_bluetooth ? 30 : 1))) return;
+  if (pakratt232_enable) {
+    kisslink = pakratt232_open(device,speed);
+    failed = (kisslink == -1) || pakratt232_init(kisslink);
+  }
+  else
+    failed = init_kisslink(device,speed,speedflag,1);
+  kisslink_try = time(NULL);
+  if (failed) {
+    if (kisslink != -1) {
+      if (pakratt232_enable)
+        pakratt232_close(kisslink);
+      else
+        close(kisslink);
+      kisslink = -1;
+    }
+    return;
+  }
+  put_error("kisslink reopened");
+  if (pakratt232_enable) return;
+  /* the TNC may have been without power: set its parameters again */
+  send_kisscmd(CMD_TXDELAY,Tpar);
+  send_kisscmd(CMD_SLOTTIME,Wpar);
+  send_kisscmd(CMD_PERSIST,Ppar);
+  send_kisscmd(CMD_TXTAIL,xTApar);
+  send_kisscmd(CMD_FULLDUP,(damaok && fulldup_on_dama) ? 1 : Dpar);
+}
+
+/* read() returned len <= 0: is the link gone? With VMIN 0, a read of 0 from
+ * a tty can also mean "no data", so ask poll() then. */
+static int kisslink_gone(int len)
+{
+  struct pollfd pfd;
+
+  if (len < 0)
+    return((errno != EAGAIN) && (errno != EWOULDBLOCK) && (errno != EINTR));
+  if (use_bluetooth) return(1);
+  pfd.fd = kisslink;
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  return((poll(&pfd,1,0) > 0) &&
+         (pfd.revents & (POLLHUP|POLLERR|POLLNVAL)));
 }
 
 static void tray_quit(void)
@@ -1742,7 +1814,7 @@ int main(int argc,char *argv[])
         if (axip_active) exit_axip();
         exit(1);
       }
-    } else if (init_kisslink(device,speed,speedflag)) {
+    } else if (init_kisslink(device,speed,speedflag,0)) {
       free(buffers);
       if (axip_active)
         exit_axip();
@@ -1904,7 +1976,8 @@ int main(int argc,char *argv[])
           max_fd = udpsock + 1;
       }
     }
-    if (kiss_active) {
+    if (kiss_active && (kisslink == -1)) reopen_kisslink();
+    if (kiss_active && (kisslink != -1)) {
       FD_SET(kisslink,&rmask);
       if (kisslink > max_fd -1)
         max_fd = kisslink + 1;
@@ -1978,7 +2051,7 @@ int main(int argc,char *argv[])
         }
       } /* if ip_mode */
     }
-    if (kiss_active) {
+    if (kiss_active && (kisslink != -1)) {
       if (FD_ISSET(kisslink,&rmask)) {
         if (pakratt232_enable) {
           unsigned char ctl;
@@ -1990,7 +2063,10 @@ int main(int argc,char *argv[])
             rx_port = 0;
             frame_to_l1(buffer, (int)frame_len);
           }
-        } else if ((len = read(kisslink,buffer,1024))) {
+          else if ((rc == 0) && kisslink_gone(0)) {
+            lost_kisslink();
+          }
+        } else if ((len = read(kisslink,buffer,1024)) > 0) {
           int hostmode_banner = 0;
           if (kam_active && !kam_mode_confirmed) {
             static const unsigned char expected_banner[] =
@@ -2026,6 +2102,9 @@ int main(int argc,char *argv[])
             }
           }
           framedata_to_queue(buffer,len);
+        }
+        else if (kisslink_gone(len)) {
+          lost_kisslink();
         }
       }
     }
