@@ -59,6 +59,7 @@
 #define MBREMSE   128         /* keine Frames mehr in den Monitorbuffer   */
 #define CBREMSE    64         /* Connect nur annehmen wenn genug frei..   */
 #define TXBREMSE   32         /* jetzt auch noch TXFRAMES wegwerfen..     */
+                              /* und Statusmeldungen (sttoch())           */
 
 #define TRUE        1         /* BOOLEAN TRUE                             */
 #define FALSE       0         /* BOOLEAN FALSE                            */
