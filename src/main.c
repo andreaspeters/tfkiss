@@ -271,6 +271,16 @@ void reset()
 */
 }
 
+/* allocb() found no free buffer. On the TNC, reset() restarted the firmware
+ * here; ours returns, and allocb() would then hand out the head of the empty
+ * free list as a buffer. So this one must not return. */
+void nobufs()
+{
+  put_error("no free buffers left, exiting");
+  exit_all();
+  exit(1);
+}
+
 void kiss()
 {
 }
