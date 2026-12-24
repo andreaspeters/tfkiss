@@ -111,7 +111,6 @@ set(tfkiss_sources
     src/process.c
     src/routing.c
     src/pakratt232.c
-    src/tray.c
 )
 
 add_executable(tfkiss ${tfkiss_sources})
